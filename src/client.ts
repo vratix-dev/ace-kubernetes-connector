@@ -3,7 +3,8 @@ import http from 'node:http'
 import { Writable } from 'node:stream'
 import { Exec, KubeConfig } from '@kubernetes/client-node'
 import { assertConnectorScope, customResources, kubernetesResources, resourcePath, type ConnectorHeartbeat, type ConnectorResult, type ConnectorScope, type CustomResource, type KubernetesCommand } from './protocol'
-import { LOG_READ_BYTES, sanitizeKubernetesResult, kubernetesPayloadTruncated } from './sanitize'
+import { LOG_READ_BYTES, LOG_TEXT_LIMIT, sanitizeKubernetesResult, kubernetesPayloadTruncated } from './sanitize'
+import { diagnosticArgv } from './diagnostics'
 
 type PodTemplate = { metadata?: { labels?: Record<string, string> }; $patch?: unknown }
 
@@ -19,13 +20,32 @@ class ResponseTooLarge extends Error {
 }
 
 /** The release this connector reports in its heartbeat; the release workflow checks it against package.json and the chart. */
-export const connectorVersion = '0.2.0'
+export const connectorVersion = '0.3.0'
 
 /** Executes scoped commands against the local Kubernetes API. */
 export class KubernetesConnectorClient {
   private readonly served = new Set<CustomResource>()
 
-  constructor(private readonly kube: KubeConfig, readonly scope: ConnectorScope, readonly mode: 'read' | 'write') {}
+  /** diagnostics: the customer turned on read-only container checks, and the reader's role may exec into pods. */
+  constructor(private readonly kube: KubeConfig, readonly scope: ConnectorScope, readonly mode: 'read' | 'write', private readonly options: { diagnostics?: boolean } = {}) {}
+
+  /** Runs a command in a container and returns its exit status and the end of its output. */
+  private containerCommand(namespace: string, pod: string, container: string, argv: string[], timeoutMs: number, bound: (output: string) => string): Promise<{ status: unknown; output: string }> {
+    return new Promise((resolve, reject) => {
+      let output = ''; let finished = false; let timedOut = false
+      const sink = new Writable({ write(chunk, _encoding, callback) { output = bound(output + chunk.toString()); callback() } })
+      const timer = setTimeout(() => { timedOut = true; socket?.close(); reject(new Error('Container command outcome is unknown.')) }, timeoutMs)
+      let socket: Awaited<ReturnType<Exec['exec']>> | undefined
+      void new Exec(this.kube).exec(namespace, pod, container, argv, sink, sink, null, false, status => {
+        finished = true; clearTimeout(timer); resolve({ status, output })
+      }).then(value => {
+        socket = value
+        if (timedOut) { value.close(); return }
+        value.on('error', () => { clearTimeout(timer); reject(new Error('Container command outcome is unknown.')) })
+        value.on('close', () => { clearTimeout(timer); if (!finished) reject(new Error('Container command outcome is unknown.')) })
+      }, () => { clearTimeout(timer); reject(new Error('Container command outcome is unknown.')) })
+    })
+  }
 
   /**
    * One API call. `tailBytes` reads text and keeps only its last bytes, from the next whole line on: a pod log's
@@ -135,20 +155,7 @@ export class KubernetesConnectorClient {
     if (command.dryRun) throw new Error('Container commands do not support dry-run.')
     const pod = await this.request(path) as { metadata?: { uid?: string } }
     if (pod.metadata?.uid !== mutation.uid) throw new ApiFailure(409)
-    return new Promise((resolve, reject) => {
-      let output = ''; let finished = false; let timedOut = false
-      const sink = new Writable({ write(chunk, _encoding, callback) { output = (output + chunk.toString()).slice(0, 32_000); callback() } })
-      const timer = setTimeout(() => { timedOut = true; socket?.close(); reject(new Error('Container command outcome is unknown.')) }, 15_000)
-      let socket: Awaited<ReturnType<Exec['exec']>> | undefined
-      void new Exec(this.kube).exec(mutation.ref.namespace, mutation.ref.name, mutation.container, mutation.argv, sink, sink, null, false, status => {
-        finished = true; clearTimeout(timer); resolve({ status, output })
-      }).then(value => {
-        socket = value
-        if (timedOut) { value.close(); return }
-        value.on('error', () => { clearTimeout(timer); reject(new Error('Container command outcome is unknown.')) })
-        value.on('close', () => { clearTimeout(timer); if (!finished) reject(new Error('Container command outcome is unknown.')) })
-      }, () => { clearTimeout(timer); reject(new Error('Container command outcome is unknown.')) })
-    })
+    return this.containerCommand(mutation.ref.namespace, mutation.ref.name, mutation.container, mutation.argv, 15_000, output => output.slice(0, 32_000))
   }
 
   /**
@@ -167,7 +174,7 @@ export class KubernetesConnectorClient {
         if (error instanceof ApiFailure && error.status === 404) this.served.delete(resource)
       }
     }))
-    return { version: connectorVersion, features: [...(this.mode === 'write' ? ['eviction', 'status_patch'] as const : []), ...customResources.filter(resource => this.served.has(resource))] }
+    return { version: connectorVersion, features: [...(this.mode === 'write' ? ['eviction', 'status_patch'] as const : this.options.diagnostics ? ['diagnostics'] as const : []), ...customResources.filter(resource => this.served.has(resource))] }
   }
 
   /** One page of a list. A page over the byte limit is retried at half the size; the continue token reaches the rest. */
@@ -206,6 +213,18 @@ export class KubernetesConnectorClient {
                 group: spec.api === 'v1' ? '' : spec.api.split('/')[0], resource: query.resource, subresource: query.subresource, verb: query.verb, namespace: query.namespace ?? undefined,
               } },
             }, { 'Content-Type': 'application/json' })
+            break
+          }
+          case 'diagnose': {
+            if (this.mode !== 'read' || !this.options.diagnostics) throw new Error('Diagnostics are not enabled for this connector.')
+            // The worker starts a request only with more than 16 seconds left, so a check bounded at 14 completes inside the
+            // lease; the container's own timeout stops the tool at 13. The output keeps its end, where a result or error is.
+            const argv = diagnosticArgv(query)
+            const { status, output } = await this.containerCommand(query.namespace, query.pod, query.container, argv, 14_000, text => text.slice(-(LOG_TEXT_LIMIT - 200))).catch(error => { throw new TransportFailure(error instanceof Error ? error.message : 'Container command failed.') })
+            // Text, like a log, so the result keeps the whole bounded output rather than an object field's shorter limit.
+            const exit = (status as { status?: string; message?: string } | null)?.status === 'Success' ? 'exit 0' : (status as { message?: string } | null)?.message ?? 'exit unknown'
+            // The status line goes last: text is cut from its start, and this line must survive.
+            data = `${output}\n${query.check} in ${query.namespace}/${query.pod}/${query.container}: ${exit}`
             break
           }
           case 'get':

@@ -52,6 +52,24 @@ describe('connector scope and local execution', () => {
     expect(sanitizeKubernetes({ kind: 'Secret', metadata: { name: 'db', uid: 'secret-uid' }, data: { password: 'base64secret' } })).toEqual({ kind: 'Secret', apiVersion: undefined, metadata: { name: 'db', uid: 'secret-uid' }, type: undefined, keys: ['password'] })
     expect(sanitizeKubernetes({ env: [{ name: 'PASSWORD', value: 'never-retain' }, { name: 'DB', valueFrom: { secretKeyRef: { name: 'db', key: 'password' } } }] })).toEqual({ env: [{ name: 'PASSWORD', value: '[redacted]' }, { name: 'DB', valueFrom: { secretKeyRef: { name: 'db', key: 'password' } } }] })
   })
+  it('reports when an object was last changed, past a later status write, so a pod started before the change can be seen as stale, without the fields written', () => {
+    const managedFields = [
+      { manager: 'helm', operation: 'Update', time: '2026-11-01T10:00:00Z', fieldsV1: { 'f:data': { 'f:password': {} } } },
+      { manager: 'kubectl-patch', operation: 'Update', time: '2026-12-01T13:30:00Z', fieldsV1: { 'f:data': { 'f:password': {} } } },
+      { manager: 'kube-controller-manager', operation: 'Update', subresource: 'status', time: '2026-12-01T13:31:00Z' },
+    ]
+    expect(sanitizeKubernetes({ kind: 'Secret', metadata: { name: 'db', creationTimestamp: '2026-11-01T10:00:00Z', managedFields }, data: { password: 'c2VjcmV0' } }))
+      .toEqual({ kind: 'Secret', apiVersion: undefined, metadata: { name: 'db', creationTimestamp: '2026-11-01T10:00:00Z', lastWrite: { time: '2026-12-01T13:30:00Z', manager: 'kubectl-patch', operation: 'Update' } }, type: undefined, keys: ['password'] })
+  })
+  it('shows plain settings such as retry timeouts and dependency addresses, never a credential-named value or an opaque token', () => {
+    const env = [{ name: 'RPC_TIMEOUT_MS', value: '50' }, { name: 'MAX_ATTEMPTS', value: '5' }, { name: 'RETRY_ENABLED', value: 'true' }, { name: 'DB_PASSWORD', value: '123456' }, { name: 'LOGIN_PIN', value: '4821' }, { name: 'PASSCODE', value: '482913' }, { name: 'DB_PW', value: '1234567' }, { name: 'TOTP', value: '123456' }, { name: 'ACCOUNT_NUMBER', value: '1234567' }, { name: 'UPSTREAM_URL', value: 'http://user:pw@rate:8084' }, { name: 'SECURITY_HMAC', value: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08' }, { name: 'SLACK_WEBHOOK_SERVICE', value: 'xoxb-1234567890-abcdefghij' }, { name: 'SERVICE_JWT', value: 'eyj.payload.sig' }, { name: 'UPSTREAM_HOST', value: '3f9a2c71d0e84b56a1c9f0e2d7b4a8c6e5f1d3b9' }, { name: 'CB', value: 'https://api.example.com/hook/T000/B000/XXXX' }, { name: 'CATALOG_ADDR', value: 'product-catalog:8081' }, { name: 'BACKEND', value: 'http://erp-backend:8000' }]
+    const sanitized = sanitizeKubernetesResult({ env }, { fingerprints: true }) as { env: Array<{ name: string; value: string }> }
+    expect(sanitized.env.slice(0, 4)).toEqual([{ name: 'RPC_TIMEOUT_MS', value: '50' }, { name: 'MAX_ATTEMPTS', value: '5' }, { name: 'RETRY_ENABLED', value: 'true' }, { name: 'DB_PASSWORD', value: '[redacted]' }])
+    // Credential-named values, and opaque tokens in address-named variables, are fingerprinted or redacted, never shown.
+    for (const item of sanitized.env.slice(4, -2)) expect(item.value, item.name).toMatch(/^\[redacted(?::|\]$)/)
+    // An address with no user, path or query cannot hold a credential, whatever the variable is called, and a wrong one is a common outage.
+    expect(sanitized.env.slice(-2)).toEqual([{ name: 'CATALOG_ADDR', value: 'product-catalog:8081' }, { name: 'BACKEND', value: 'http://erp-backend:8000' }])
+  })
   it('retains Secret volume reference names for diagnosis while still redacting credential values', () => {
     const pod = { spec: { volumes: [{ name: 'db', secret: { secretName: 'db-credentials', items: [{ key: 'password', path: 'pw' }] } }], containers: [{ name: 'app', env: [{ name: 'API_TOKEN', value: 'literal' }] }] }, data: { secretName: 'Bearer abc.def', token: 'literal' } }
     expect(sanitizeKubernetes(pod)).toEqual({ spec: { volumes: [{ name: 'db', secret: { secretName: 'db-credentials', items: [{ key: 'password', path: 'pw' }] } }], containers: [{ name: 'app', env: [{ name: 'API_TOKEN', value: '[redacted]' }] }] }, data: { secretName: '[redacted]', token: '[redacted]' } })
@@ -87,7 +105,7 @@ describe('eviction, status patches and capabilities', () => {
   it('reports only the custom resources the cluster serves, and eviction and status patches only on a writer', async () => {
     discovery(200, 404, 200)
     const heartbeat = await client('write').capabilities()
-    expect(heartbeat).toEqual({ version: '0.2.0', features: ['eviction', 'status_patch', 'applications', 'helmreleases'] })
+    expect(heartbeat).toEqual({ version: connectorVersion, features: ['eviction', 'status_patch', 'applications', 'helmreleases'] })
     expect(connectorHeartbeatSchema.parse(heartbeat)).toEqual(heartbeat)
     discovery(200, 404, 200)
     expect((await client('read').capabilities()).features).toEqual(['applications', 'helmreleases'])
@@ -198,14 +216,14 @@ describe('reads keep the evidence an incident turns on', () => {
   it('lets equal literal environment values be told from changed ones without disclosing either', () => {
     const container = (env: Array<{ name: string; value: unknown }>) => sanitizeKubernetesResult({ spec: { template: { spec: { containers: [{ name: 'api', env }] } } } }, { fingerprints: true }) as { spec: { template: { spec: { containers: Array<{ env: Array<{ name: string; value: string }> }> } } } }
     const values = (env: Array<{ name: string; value: unknown }>) => container(env).spec.template.spec.containers[0].env.map(item => item.value)
-    const before = values([{ name: 'PAYMENTS_API_URL', value: 'https://payments.internal' }, { name: 'LOG_LEVEL', value: 'info' }])
-    const after = values([{ name: 'PAYMENTS_API_URL', value: 'https://payments.staging.internal' }, { name: 'LOG_LEVEL', value: 'info' }])
+    const before = values([{ name: 'PAYMENTS_MODE', value: 'live-v1' }, { name: 'LOG_LEVEL', value: 'info' }])
+    const after = values([{ name: 'PAYMENTS_MODE', value: 'live-v2' }, { name: 'LOG_LEVEL', value: 'info' }])
     expect([...before, ...after].every(value => literalFingerprint.test(value))).toBe(true)
     expect(after[0]).not.toBe(before[0])
     // An unchanged value keeps its fingerprint, so nothing is reported as changed when nothing did.
     expect(after[1]).toBe(before[1])
     // A name defined twice: whether the two definitions differ is visible.
-    const shadowed = values([{ name: 'UPSTREAM_HOST', value: 'cart:8080' }, { name: 'UPSTREAM_HOST', value: 'cart-canary:8080' }])
+    const shadowed = values([{ name: 'CHECKOUT_MODE', value: 'cart-v1' }, { name: 'CHECKOUT_MODE', value: 'cart-v2' }])
     expect(shadowed[0]).not.toBe(shadowed[1])
     // A value copied from a fingerprint is still a different value, and key order alone is not a change.
     expect(values([{ name: 'LOG_LEVEL', value: before[1] }])[0]).not.toBe(before[1])

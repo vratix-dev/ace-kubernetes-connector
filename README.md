@@ -2,7 +2,7 @@
 
 The connector runs inside your cluster and lets Ace inspect it and, with a writer, change it: by default both cover the whole cluster. It opens outbound HTTPS connections to your Ace installation. No inbound port, exposed Kubernetes API or uploaded kubeconfig is needed.
 
-- **Reader:** get/list on supported resources and container logs in every namespace, plus cluster-scoped reads (nodes, namespaces, storage, RBAC and admission webhooks), so an incident whose cause sits in another namespace, such as DNS in `kube-system` or an admission controller's own namespace, can be traced. It cannot read Secrets. Literal environment values leave the cluster only as keyed fingerprints: within one connector run equal values have equal fingerprints, the key never leaves the reader's process, and credential-named values are not fingerprinted at all.
+- **Reader:** get/list on supported resources and container logs in every namespace, plus cluster-scoped reads (nodes, namespaces, storage, RBAC and admission webhooks), so an incident whose cause sits in another namespace, such as DNS in `kube-system` or an admission controller's own namespace, can be traced. It cannot read Secrets. A literal environment value is shown as it is only when it cannot hold a credential and a wrong one commonly causes outages: a plain number, duration, size or on/off word in a variable named like a setting (`RPC_TIMEOUT_MS=50`), or a dependency address told by the value's shape (`product-catalog:8081`, `http://otel-collector:4317`) with no user, path, query or token-shaped part. Other literals leave the cluster only as keyed fingerprints: within one connector run equal values have equal fingerprints, and the key never leaves the reader's process. Credential-named values are never shown or fingerprinted. Each object's last write (time, field manager, operation) is kept from its managed fields, which are otherwise dropped.
 - **Writer (optional):** a separate release with its own credential, used only for changes you approve in Ace. By default it may change the supported namespaced objects in every namespace (never Secrets), so a fix can land where the cause is; cluster-scoped changes need `clusterResources=true` (cluster administration, every API group and verb). This includes pod evictions through the Eviction API, which respects PodDisruptionBudgets, and status patches of custom resources (an Argo Rollout's abort or promote). Ace still acts only within the action scope you confirm for each workload.
 - **Limiting either connector:** set `allNamespaces=false` and list `namespaces`; it then covers only those. Secrets are read, as metadata only, in listed namespaces alone.
 - **GitOps and progressive delivery:** the reader also gets and lists Argo CD `Application`, Argo Rollouts `Rollout` and Flux `Kustomization`/`HelmRelease` objects when those CRDs are installed, in every namespace a cluster-wide reader reads. Include the namespace your Argo CD Applications or Flux objects live in (for example `argocd` or `flux-system`) to let Ace see and, with the writer, act on them.
@@ -21,7 +21,7 @@ kubectl create namespace ace-connectors
 # The credential comes from a file downloaded during setup, so it never appears in shell history.
 kubectl -n ace-connectors create secret generic ace-read-0123abcd --from-file=token=ace-read-0123abcd.token
 helm upgrade --install ace-read-0123abcd oci://ghcr.io/vratix-dev/charts/ace-kubernetes-connector \
-  --version 0.2.0 --namespace ace-connectors \
+  --version 0.3.0 --namespace ace-connectors \
   --set connectorId=0123abcd-... --set mode=read --set apiUrl=https://ace.example.com \
   --set clusterName=production --set 'namespaces={checkout,billing}' \
   --set existingSecret=ace-read-0123abcd
@@ -38,6 +38,7 @@ The same values work in a values file for Argo CD, Flux or other GitOps tools. K
 | `namespaces` | Namespaces to limit the connector to when `allNamespaces=false`. Optional otherwise. |
 | `allNamespaces` | Cover every namespace (Secrets excepted). Default `true`. |
 | `clusterResources` | Also grant cluster-scoped access. Default `true` for the reader, `false` for the writer. |
+| `diagnostics` | Reader only. Let the reader run fixed read-only checks inside containers, so Ace sees what a client sees: Redis `PING` and `INFO`, Kafka consumer group and topic descriptions, `pg_isready`, a DNS lookup, and a query to an in-cluster Prometheus. Grants the reader `pods/exec` in every namespace it reads (with `allNamespaces`, cluster-wide, `kube-system` included). Ace can only run the fixed checks, but anyone holding the reader's token could run any command in those pods, so turn it on only where that token is guarded like a writer's. Default `false`. |
 | `image.repository` / `image.digest` | Released charts pin the image they were tested with. Override both to use a registry mirror. Mutable tags are rejected. |
 | `imagePullSecrets` | Registry Secrets for a private mirror. |
 | `existingSecret` | Secret with the Ace credential under the key `token`. |

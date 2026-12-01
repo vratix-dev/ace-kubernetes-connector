@@ -18,7 +18,7 @@ async function main() {
   const kube = new KubeConfig()
   if (process.env.KUBECONFIG) kube.loadFromFile(process.env.KUBECONFIG)
   else kube.loadFromCluster()
-  const client = new KubernetesConnectorClient(kube, scope, mode)
+  const client = new KubernetesConnectorClient(kube, scope, mode, { diagnostics: mode === 'read' && process.env.ACE_DIAGNOSTICS === 'true' })
   const endpoint = new URL(`/api/connectors/kubernetes/${mode}/${id}`, api)
   const token = async () => process.env.ACE_CONNECTOR_TOKEN_FILE ? (await readFile(process.env.ACE_CONNECTOR_TOKEN_FILE, 'utf8')).trim() : z.string().min(32).parse(process.env.ACE_CONNECTOR_TOKEN)
   const shutdown = new AbortController()

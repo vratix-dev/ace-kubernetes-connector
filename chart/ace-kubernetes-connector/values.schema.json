@@ -48,6 +48,10 @@
     "allNamespaces": {
       "type": ["boolean", "null"]
     },
+    "diagnostics": {
+      "type": "boolean",
+      "description": "Let the reader run fixed read-only checks inside containers. Grants the reader pods/exec."
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
