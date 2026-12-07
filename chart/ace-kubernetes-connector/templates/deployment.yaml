@@ -74,6 +74,8 @@ spec:
               value: {{ include "connector.clusterResources" . | quote }}
             - name: ACE_ALL_NAMESPACES
               value: {{ include "connector.allNamespaces" . | quote }}
+            - name: ACE_DIAGNOSTICS
+              value: {{ and (eq .Values.mode "read") .Values.diagnostics | toString | quote }}
             - name: ACE_CONNECTOR_TOKEN_FILE
               value: /var/run/ace/token
             - name: TSX_DISABLE_CACHE

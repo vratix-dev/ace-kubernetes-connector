@@ -48,12 +48,20 @@ export type CustomResource = (typeof customResources)[number]
 export const kubernetesResourceSchema = z.enum(Object.keys(kubernetesResources) as [keyof typeof kubernetesResources, ...Array<keyof typeof kubernetesResources>])
 export const kubernetesRefSchema = z.object({ resource: kubernetesResourceSchema, namespace: name.nullable(), name }).strict()
 export type KubernetesRef = z.infer<typeof kubernetesRefSchema>
+/**
+ * Read-only checks a reader runs inside a container when diagnostics are on (src/diagnostics.ts): each is a fixed
+ * script, and only its validated argument and port vary.
+ */
+export const diagnosticChecks = ['redis_ping', 'redis_info', 'kafka_consumer_groups', 'kafka_topics', 'postgres_ready', 'dns_lookup', 'prometheus_query'] as const
+export const diagnosticQuerySchema = z.object({ operation: z.literal('diagnose'), namespace: name, pod: name, container: name, check: z.enum(diagnosticChecks), argument: z.string().min(1).max(500).optional(), port: z.number().int().min(1).max(65535).optional() }).strict()
+export type DiagnosticQuery = z.infer<typeof diagnosticQuerySchema>
 export const kubernetesReadSchema = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('list'), resource: kubernetesResourceSchema, namespace: name.nullable(), selector: z.string().max(500).optional(), continueToken: z.string().max(4096).optional(), limit: z.number().int().min(1).max(200).default(100) }).strict(),
   z.object({ operation: z.literal('get'), ref: kubernetesRefSchema }).strict(),
   z.object({ operation: z.literal('logs'), namespace: name, pod: name, container: name, previous: z.boolean().default(false), sinceTime: z.string().datetime({ offset: true }), tailLines: z.number().int().min(1).max(300).default(150) }).strict(),
   z.object({ operation: z.literal('access'), resource: kubernetesResourceSchema, namespace: name.nullable(), verb: z.enum(['get', 'list', 'patch', 'create', 'delete']), subresource: z.enum(['exec', 'eviction', 'status']).optional() }).strict(),
   z.object({ operation: z.literal('identity') }).strict(),
+  diagnosticQuerySchema,
 ])
 export type KubernetesRead = z.infer<typeof kubernetesReadSchema>
 const patch = z.object({ op: z.enum(['add', 'remove', 'replace', 'test']), path: z.string().min(1).max(500).startsWith('/'), value: z.unknown().optional() }).strict().refine(item => item.op === 'remove' || Object.hasOwn(item, 'value'), 'This patch operation requires a value.')
@@ -93,10 +101,11 @@ export const connectorResultSchema = z.object({
 export type ConnectorResult = z.infer<typeof connectorResultSchema>
 
 /**
- * What this connector can do, sent with every poll and required by Ace. A writer reports eviction and status patches.
+ * What this connector can do, sent with every poll and required by Ace. A writer reports eviction and status patches;
+ * a reader reports diagnostics when the customer turned them on (the chart's diagnostics value).
  * Custom resources are reported by name when the cluster serves their API; Ace answers for a command on one that is not.
  */
-export const connectorFeatures = ['eviction', 'status_patch', ...customResources] as const
+export const connectorFeatures = ['eviction', 'status_patch', 'diagnostics', ...customResources] as const
 export const connectorHeartbeatSchema = z.object({
   version: z.string().regex(/^\d+\.\d+\.\d+$/),
   features: z.array(z.enum(connectorFeatures)).max(20),
@@ -115,7 +124,7 @@ export function assertConnectorScope(command: KubernetesCommand, scope: Connecto
   const query = command.mode === 'read' ? command.query : command.mutation
   if (query.operation === 'identity') return
   const namespace = 'ref' in query ? query.ref.namespace : query.namespace
-  const resource = query.operation === 'logs' ? 'pods' : 'ref' in query ? query.ref.resource : query.resource
+  const resource = query.operation === 'logs' || query.operation === 'diagnose' ? 'pods' : 'ref' in query ? query.ref.resource : query.resource
   // Secrets stay in the selected namespaces even for a cluster-wide connector.
   const covered = (name: string) => scope.namespaces.includes(name) || Boolean(scope.allNamespaces) && resource !== 'secrets'
   if (namespace ? !covered(namespace) : !scope.clusterResources) throw new Error('The request is outside the connector scope.')

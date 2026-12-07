@@ -516,6 +516,63 @@
                   "operation"
                 ],
                 "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "const": "diagnose"
+                  },
+                  "namespace": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+                  },
+                  "pod": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+                  },
+                  "container": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+                  },
+                  "check": {
+                    "type": "string",
+                    "enum": [
+                      "redis_ping",
+                      "redis_info",
+                      "kafka_consumer_groups",
+                      "kafka_topics",
+                      "postgres_ready",
+                      "dns_lookup",
+                      "prometheus_query"
+                    ]
+                  },
+                  "argument": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  }
+                },
+                "required": [
+                  "operation",
+                  "namespace",
+                  "pod",
+                  "container",
+                  "check"
+                ],
+                "additionalProperties": false
               }
             ]
           }
@@ -1185,6 +1242,7 @@
           "enum": [
             "eviction",
             "status_patch",
+            "diagnostics",
             "applications",
             "rollouts",
             "kustomizations",

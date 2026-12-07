@@ -18,6 +18,11 @@ allNamespaces: null
 # admission webhooks; write: every API group and verb). Unset means true for a
 # reader and false for a writer.
 clusterResources: null
+# Let the reader run read-only checks inside containers so Ace sees what a client
+# sees: Redis PING and INFO, Kafka consumer group and topic descriptions,
+# pg_isready, a DNS lookup and a query to an in-cluster Prometheus. Each check is
+# a fixed command. Grants the reader pods/exec. Reader only.
+diagnostics: false
 
 image:
   repository: ghcr.io/vratix-dev/ace-kubernetes-connector

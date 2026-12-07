@@ -42,6 +42,13 @@
 - apiGroups: [""]
   resources: [pods, services, endpoints, configmaps, events, persistentvolumeclaims, resourcequotas, limitranges, serviceaccounts, pods/log]
   verbs: [get, list]
+{{- if .Values.diagnostics }}
+# Diagnostics: the reader runs its fixed read-only checks (Redis PING and INFO, Kafka group and topic describe,
+# pg_isready, a DNS lookup, a Prometheus query) inside containers.
+- apiGroups: [""]
+  resources: [pods/exec]
+  verbs: [create, get]
+{{- end }}
 - apiGroups: [apps]
   resources: [deployments, replicasets, statefulsets, daemonsets, controllerrevisions]
   verbs: [get, list]
